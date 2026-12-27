@@ -163,3 +163,19 @@ def test_names_make_unique_update_renamed(mdata: md.MuData):
     old_names = getattr(mdata, namesattr)
     namesfun()
     assert_equal(old_names, getattr(mdata, namesattr), exact=True)
+
+
+@pytest.mark.parametrize("mdata", (0, 1), indirect=True)
+def test_only_drop_selected_columns(mdata: md.MuData):
+    mdata.var["keep"] = 1
+    mdata.var["mod1:score"] = 2
+    expected = mdata.var.copy()
+
+    mdata.pull_var(columns="feature_type", mods="mod1", only_drop=True)
+    assert "feature_type" not in mdata["mod1"].var
+    assert "feature_type" in mdata["mod2"].var
+    pd.testing.assert_frame_equal(mdata.var, expected)
+
+    mdata.push_var(columns="score", mods="mod1", only_drop=True)
+    assert "score" not in mdata["mod1"].var
+    pd.testing.assert_frame_equal(mdata.var, expected.drop(columns="mod1:score"))
