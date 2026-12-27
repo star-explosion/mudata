@@ -1,0 +1,221 @@
+name: Compare MuData parent, selected column deletion and pull request integration
+on:
+  push:
+    branches: ['verify/only-drop-22995c3']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3','3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 22995c311b28da3cb73c29a6e943197be972bcd1
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify revisions and install
+        run: |
+          test "$(git rev-parse HEAD)" = 22995c311b28da3cb73c29a6e943197be972bcd1
+          test "$(git rev-parse HEAD^)" = 02b660b0accde10e69b6d7d121ce01baf34651ac
+          git diff --stat HEAD^ HEAD
+          git fetch --no-tags origin 1b7cf46ef079d90a259567425b0c1ec7152d477e
+          git diff --exit-code FETCH_HEAD HEAD -- src CHANGELOG.md
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[io]' 'pandas==${{ matrix.pandas }}' fast-array-utils jsonschema referencing pytest ruff coverage
+      - name: Compare column selection, errors, wall times and traced allocations
+        run: |
+          python -u - <<'PY'
+          import ast, platform, subprocess, statistics, tracemalloc, time, gc, warnings
+          from pathlib import Path
+          from importlib.metadata import version
+          import pandas as pd, numpy as np
+          from anndata import AnnData
+          from mudata import MuData
+          import mudata._core.mudata as core
+          p='src/mudata/_core/mudata.py'
+          assert Path(core.__file__).resolve()==Path(p).resolve()
+          if pd.__version__.startswith('2.'): pd.options.mode.copy_on_write=True
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,version('anndata'),version('mudata'))
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          tree=ast.parse(subprocess.check_output(['git','show','HEAD^:'+p]))
+          klass=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='MuData')
+          code=ast.Module(body=[x for x in klass.body if getattr(x,'name','') in ('_pull_attr','_push_attr')],type_ignores=[])
+          ns=vars(core).copy()
+          exec(compile(code,'parent.py','exec',flags=__import__('__future__').annotations.compiler_flag),ns)
+          methods=[ns,{k:getattr(MuData,k) for k in ('_pull_attr','_push_attr')}]
+          def select(i):
+              for name in ('_pull_attr','_push_attr'):
+                  setattr(MuData,name,methods[i][name])
+          def build(n,attr):
+              idx=pd.Index(np.arange(n).astype(str))
+              axis=int(attr=='var')
+              mods={}
+              for m,ids in [('a',idx),('b',idx[::-2]),('c',idx[n//3:])]:
+                  obj=AnnData(**{attr:pd.DataFrame(index=ids)})
+                  mods[m]=obj
+              data=MuData(mods,axis=axis)
+              return data
+          def prepare(d,attr):
+              for key,obj in [('global',d),*d.mod.items()]:
+                  frame=getattr(obj,attr)
+                  n=len(frame)
+                  frame['keep']=np.arange(n)
+                  frame['score']=np.arange(n)*0.5
+                  frame['category']=pd.Categorical(np.arange(n)%5)
+                  frame['flag']=np.arange(n)%3==0
+                  frame['id_'+key]=pd.array(np.arange(n),dtype='Int64')
+          def snap(d,attr):
+              return [getattr(obj,attr).copy() for obj in [d,*d.mod.values()]]
+          cases=0
+          for attr in ['obs','var']:
+              for direction in ['pull','push']:
+                  for opts in [{},{'columns':'score'},{'columns':['flag','category'],'mods':['b','c']},{'mods':'a'},{'columns':'missing'},{'columns':[]},{'mods':'unknown'},{'common':False},{'join_common':True} if direction=='pull' else {'prefixed':False}]:
+                      for mode in ({},{'drop':True},{'only_drop':True},{'only_drop':True,'drop':True}):
+                          results=[]
+                          for i in [0,1]:
+                              select(i)
+                              d=build(47,attr)
+                              prepare(d,attr)
+                              status=None
+                              with warnings.catch_warnings(record=True) as wrn:
+                                  warnings.simplefilter('always')
+                                  try: getattr(d,direction+'_'+attr)(**opts,**mode)
+                                  except (KeyError,ValueError,IndexError) as exc: status=(type(exc),str(exc))
+                              results.append((status,[str(w.message) for w in wrn],snap(d,attr)))
+                          a,b=results
+                          assert a[:2]==b[:2],(attr,direction,mode,opts,a[:2],b[:2])
+                          for x,y in zip(a[2],b[2]):pd.testing.assert_frame_equal(x,y,check_exact=True)
+                          cases+=1
+          print('CONTROL',cases,'matched frames, exceptions and warnings')
+          import mudata
+          for path in sorted(Path('tests/data/archives/v0.4.2').glob('*.h5mu')):
+              for attr,direction in [('var','pull'),('obs','push')]:
+                  results=[]
+                  for i in [0,1]:
+                      select(i)
+                      data=mudata.read_h5mu(path)
+                      getattr(data,direction+'_'+attr)(only_drop=True)
+                      results.append(snap(data,attr))
+                  for x,y in zip(*results):pd.testing.assert_frame_equal(x,y,check_exact=True)
+                  print('CONTROL',path.name,attr,direction,'matched')
+          for n in [100,100000]:
+              for attr in ('obs','var'):
+                  for direction in ('pull','push'):
+                      d=build(n,attr)
+                      fn=getattr(d,direction+'_'+attr)
+                      names=['score','category','flag']
+                      def once(i,mem=False):
+                          select(i)
+                          prepare(d,attr)
+                          gc.collect()
+                          if mem:tracemalloc.start()
+                          t=time.perf_counter_ns()
+                          fn(columns=names,only_drop=True)
+                          dt=(time.perf_counter_ns()-t)*1e-6
+                          if mem:
+                              peak=tracemalloc.get_traced_memory()[1]
+                              tracemalloc.stop()
+                          for obj in [d,*d.mod.values()]:
+                              assert all((k in getattr(obj,attr))==((obj is d)==(direction=='pull')) for k in names)
+                          return peak if mem else dt
+                      once(0);once(1)
+                      samples=[[],[]]
+                      for order in [(0,1),(1,0)]*5:
+                          for i in order:samples[i].append(once(i))
+                      a,b=map(statistics.median,samples)
+                      peaks=[once(i,True) for i in (0,1)]
+                      print('RESULT',direction,attr,n,'ms',round(a,4),round(b,4),'speedup',round(a/b,2),'wins',sum(x>y for x,y in zip(*samples)),'peak B',peaks)
+          PY
+      - name: Test all modules
+        if: always()
+        run: |
+          python -u - <<'PY'
+          import xml.etree.ElementTree as ET
+          import subprocess, sys
+          status=[]
+          for tag,ref in [('parent','HEAD^'),('candidate','HEAD')]:
+              subprocess.run(['git','restore','--source='+ref,'--','src/mudata/_core/mudata.py','tests/test_obs_var.py','CHANGELOG.md'],check=True)
+              report='../'+tag+'.xml'
+              run=subprocess.run([sys.executable,'-m','pytest','-q','--tb=short','--junitxml',report])
+              assert run.returncode in (0,1)
+              failures=sorted((x.get('classname'),x.get('name'),x.find('failure').get('message')) for x in ET.parse(report).iter('testcase') if x.find('failure') is not None)
+              print('CONTROL',tag,'failures',len(failures),[f[1] for f in failures])
+              assert (not failures)==(run.returncode==0)
+              status.append(failures)
+          assert status[0]==status[1]
+          if status[0]:
+              assert '${{ matrix.pandas }}'=='2.3.3'
+              assert all('test_backwards_compat_files' in n or 'test_view_setattr' in n for c,n,msg in status[0])
+          print('CONTROL identical full-suite failure names and messages:',len(status[0]))
+          PY
+          git diff --exit-code
+          python -m pytest -q --tb=short tests/test_obs_var.py tests/test_pull_push.py
+      - name: Check changed code
+        if: always()
+        run: |
+          ruff check src/mudata/_core/mudata.py tests/test_obs_var.py
+          ruff format --check src/mudata/_core/mudata.py tests/test_obs_var.py
+      - name: Verify combined tree with PR 256
+        if: always() && matrix.pandas == '3.1.2'
+        run: |
+          git fetch --no-tags https://github.com/scverse/mudata.git refs/pull/256/head
+          test "$(git rev-parse FETCH_HEAD)" = f32e1448820601070e13e7259b70a10fff780540
+          git merge-tree --write-tree HEAD FETCH_HEAD
+          tree=$(git merge-tree --write-tree HEAD FETCH_HEAD)
+          git restore --staged --worktree --source="$tree" -- .
+          test "$(git write-tree)" = "$tree"
+          python -m pytest -q --tb=short tests/test_obs_var.py tests/test_pull_push.py
+
+  hatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ['3.12','3.14','types']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 22995c311b28da3cb73c29a6e943197be972bcd1
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.task == '3.12' && '3.12' || '3.14' }}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify checkout
+        run: |
+          test "$(git rev-parse HEAD)" = 22995c311b28da3cb73c29a6e943197be972bcd1
+          test "$(git rev-parse HEAD^)" = 02b660b0accde10e69b6d7d121ce01baf34651ac
+          git diff --check HEAD^ HEAD
+      - name: Run repository stable environment
+        if: matrix.task != 'types'
+        run: |
+          name=$(uvx hatch env show --json | jq -er 'to_entries | map(select((.key | startswith("hatch-test")) and (.key | contains("stable")) and (.value.python == "${{ matrix.task }}"))) | first.key')
+          echo "ENV $name"
+          uvx hatch run "$name":python -c "import sys, pandas, anndata, mudata; print('ENV',sys.version, pandas.__version__, anndata.__version__, mudata.__file__)"
+          uvx hatch run "$name":python -m pytest -q --tb=short
+      - name: Run repository type check
+        if: matrix.task == 'types'
+        run: uvx hatch run hatch-check-types:check
