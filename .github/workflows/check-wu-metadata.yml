@@ -1,0 +1,158 @@
+name: Compare metadata and row maps before and after H5MU round trips
+on:
+  push:
+    branches: ['verify/wu-metadata-6992c9f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3','3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6992c9f5b1140d3536d33508b13871dc540050b6
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify revisions and install
+        run: |
+          test "$(git rev-parse HEAD)" = 6992c9f5b1140d3536d33508b13871dc540050b6
+          test "$(git rev-parse HEAD^)" = 02b660b0accde10e69b6d7d121ce01baf34651ac
+          git diff --stat HEAD^ HEAD
+          git fetch --no-tags origin 1b7cf46ef079d90a259567425b0c1ec7152d477e
+          git diff --exit-code FETCH_HEAD HEAD -- src CHANGELOG.md
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[io]' 'pandas==${{ matrix.pandas }}' fast-array-utils jsonschema referencing pytest ruff coverage awkward
+      - uses: actions/checkout@v4
+        with:
+          repository: scverse/scirpy
+          ref: c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          path: scirpy-data
+          sparse-checkout: src/scirpy/tests/data/wu2020_200.h5mu
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify real metadata, row order and wall time on Wu 2020
+        run: |
+          python -u - <<'PY'
+          import ast, platform, subprocess, statistics, tracemalloc, time, gc, warnings
+          from pathlib import Path
+          from importlib.metadata import version
+          import pandas as pd, numpy as np
+          from anndata import AnnData
+          from mudata import MuData
+          import mudata._core.mudata as core
+          p='src/mudata/_core/mudata.py'
+          assert Path(core.__file__).resolve()==Path(p).resolve()
+          if pd.__version__.startswith('2.'): pd.options.mode.copy_on_write=True
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,version('anndata'),version('mudata'))
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          tree=ast.parse(subprocess.check_output(['git','show','HEAD^:'+p]))
+          klass=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='MuData')
+          code=ast.Module(body=[x for x in klass.body if getattr(x,'name','') in ('_pull_attr','_push_attr')],type_ignores=[])
+          ns=vars(core).copy()
+          exec(compile(code,'parent.py','exec',flags=__import__('__future__').annotations.compiler_flag),ns)
+          methods=[ns,{k:getattr(MuData,k) for k in ('_pull_attr','_push_attr')}]
+          def select(i):
+              for name in ('_pull_attr','_push_attr'):
+                  setattr(MuData,name,methods[i][name])
+          import mudata as md
+          import anndata as ad
+          import scipy.sparse as sp
+          import sys
+          print('ENV',version('awkward'))
+          path=Path('scirpy-data/src/scirpy/tests/data/wu2020_200.h5mu')
+          assert path.stat().st_size==4337060
+          def load():
+              return md.read_h5mu(path)
+          def objs(d):
+              return [d,*d.mod.values()]
+          def shape(d):
+              return [(o.n_obs,o.n_vars,len(o.obs.columns),len(o.var.columns)) for o in objs(d)]
+          def check(a,b):
+              assert a.axis==b.axis and list(a.mod)==list(b.mod)
+              for u,v in zip(objs(a),objs(b)):
+                  for name in ('obs','var'):
+                      pd.testing.assert_frame_equal(getattr(u,name),getattr(v,name),check_exact=True)
+              for key in a.mod:
+                  for attr in ('obsmap','varmap'):
+                      np.testing.assert_array_equal(getattr(a,attr)[key],getattr(b,attr)[key],strict=True)
+                  x,y=a.mod[key].X,b.mod[key].X
+                  if sp.issparse(x):
+                      assert sp.issparse(y) and x.dtype==y.dtype and x.shape==y.shape and (x!=y).nnz==0
+                  elif x is None:
+                      assert y is None
+                  else:
+                      np.testing.assert_array_equal(x,y,strict=True)
+          def rows(d,attr,pull):
+              return d.mod.values() if pull else [d]
+          def count(d,attr,pull):
+              return sum(len(getattr(o,attr).columns) for o in rows(d,attr,pull))
+          initial=load()
+          print('INPUT Wu2020',list(initial.mod),shape(initial))
+          scenarios=0
+          for attr in ['obs','var']:
+              for direction in ['pull','push']:
+                  pull=direction=='pull'
+                  method=direction+'_'+attr
+                  def prepare():
+                      d=load()
+                      if not pull and not count(d,attr,pull):
+                          getattr(d,'pull_'+attr)()
+                      return d
+                  if not count(initial,attr,pull) and (pull or not count(initial,attr,True)):
+                      print('CHECK no source fields',method)
+                      continue
+                  for opts in [dict(only_drop=True),dict(drop=True),{}]:
+                      snapshots=[]
+                      reopened=[]
+                      for i in [0,1]:
+                          select(i)
+                          d=prepare()
+                          before=count(d,attr,pull)
+                          assert before>0
+                          getattr(d,method)(**opts)
+                          after=count(d,attr,pull)
+                          assert (after<before if opts else after==before),(method,opts,before,after)
+                          snapshots.append(d.copy())
+                          out=Path('result'+str(i)+'.h5mu')
+                          d.write_h5mu(out)
+                          reopened.append(md.read_h5mu(out))
+                      check(*snapshots)
+                      check(*reopened)
+                      scenarios+=1
+                      print('CONTROL',method,opts,before,after,'matched metadata, maps and X in memory and after persistence',shape(reopened[0]))
+                  d=prepare()
+                  m=getattr(d,method)
+                  sources=list(rows(d,attr,pull))
+                  originals=[getattr(o,attr).copy() for o in sources]
+                  timings=[[],[]]
+                  for r,order in enumerate([(0,1),(1,0)]*9):
+                      for i in order:
+                          select(i)
+                          for obj,frame in zip(sources,originals):
+                              setattr(obj,attr,frame.copy())
+                          before=count(d,attr,pull)
+                          t=time.perf_counter_ns()
+                          m(only_drop=True)
+                          dt=time.perf_counter_ns()-t
+                          assert count(d,attr,pull)<before
+                          if r>=2: timings[i].append(dt/1e6)
+                  a,b=map(statistics.median,timings)
+                  print('RESULT',method,before,'columns',len(timings[0]),'per version median ms',a,b,'ratio',a/b,'wins',sum(x>y for x,y in zip(*timings)))
+          assert scenarios>=6
+          print('CONTROL',scenarios,'successful comparisons')
+          PY
