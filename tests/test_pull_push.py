@@ -154,6 +154,22 @@ def assert_dtypes(df: pd.DataFrame, suffix: str, prefix: str = ""):
     )
 
 
+def test_only_drop_selected_columns(mdata: MuData, attr: AxisAttr):
+    global_df = getattr(mdata, attr)
+    global_df["keep"] = 1
+    global_df["mod1:score"] = 2
+    expected = global_df.copy()
+
+    getattr(mdata, f"pull_{attr}")(columns="common_col", mods="mod1", only_drop=True)
+    assert "common_col" not in getattr(mdata["mod1"], attr)
+    assert "common_col" in getattr(mdata["mod2"], attr)
+    pd.testing.assert_frame_equal(getattr(mdata, attr), expected)
+
+    getattr(mdata, f"push_{attr}")(columns="score", mods="mod1", only_drop=True)
+    assert "score" not in getattr(mdata["mod1"], attr)
+    pd.testing.assert_frame_equal(getattr(mdata, attr), expected.drop(columns="mod1:score"))
+
+
 def test_raises_on_view(mdata: MuData, attr: AxisAttr):
     getattr(mdata, attr)["foo"] = 42
     view = mdata[:42]

@@ -1411,9 +1411,6 @@ class MuData:
             elif len(mods) == self.n_mod:
                 mods = None
 
-        if only_drop:
-            drop = True
-
         cols: dict[str, list[MetadataColumn]] = {}
 
         # get all columns from all modalities and count how many times each column is present
@@ -1501,12 +1498,16 @@ class MuData:
         dfs: list[pd.DataFrame] = []
         for m, modcols in cols.items():
             mod = self._mod[m]
+            mod_df = getattr(mod, attr)
+            names = [col.derived_name for col in modcols]
+            if drop or only_drop:
+                setattr(mod, attr, mod_df.drop(columns=names))
+            if only_drop:
+                continue
+
             mod_map = attrmap[m]
             mask = mod_map > 0
-
-            mod_df = getattr(mod, attr)[[col.derived_name for col in modcols]]
-            if drop:
-                setattr(mod, attr, getattr(mod, attr).drop(columns=mod_df.columns))
+            mod_df = mod_df[names]
 
             # prepend modality prefix to column names if requested via arguments and there are no skipped modalities with
             # the same column name (prefixing those columns may cause problems with future pulls or pushes)
@@ -1738,9 +1739,6 @@ class MuData:
             elif len(mods) == self.n_mod:
                 mods = None
 
-        if only_drop:
-            drop = True
-
         # get all global columns
         cols = [MetadataColumn(allowed_prefixes=self._mod.keys(), name=name) for name in getattr(self, attr).columns]
 
@@ -1786,35 +1784,35 @@ class MuData:
                     "this has to be resolved first."
                 )
 
-        attrmap = getattr(self, f"{attr}map")
-        for m, mod in self._mod.items():
-            if mods is not None and m not in mods:
-                continue
+        if not only_drop:
+            attrmap = getattr(self, f"{attr}map")
+            for m, mod in self._mod.items():
+                if mods is not None and m not in mods:
+                    continue
 
-            mod_map = attrmap[m]
-            mask = mod_map > 0
-            mod_n_attr = mod.n_obs if attr == "obs" else mod.n_vars
+                mod_map = attrmap[m]
+                mask = mod_map > 0
+                mod_n_attr = mod.n_obs if attr == "obs" else mod.n_vars
 
-            # get all common and modality-specific columns for the current modality
-            mod_cols = [col for col in cols if col.prefix == m or col.klass == "common"]
-            df = getattr(self, attr)[mask][[col.name for col in mod_cols]]
+                # get all common and modality-specific columns for the current modality
+                mod_cols = [col for col in cols if col.prefix == m or col.klass == "common"]
+                df = getattr(self, attr)[mask][[col.name for col in mod_cols]]
 
-            # strip modality prefix where necessary
-            df.columns = [col.derived_name for col in mod_cols]
+                # strip modality prefix where necessary
+                df.columns = [col.derived_name for col in mod_cols]
 
-            # reorder global DF to conform to modality order
-            idx = np.empty(mod_n_attr, dtype=mod_map.dtype)
-            idx[mod_map[mask] - 1] = np.arange(mod_n_attr)
-            df = df.iloc[idx].set_index(np.arange(mod_n_attr, dtype=mod_map.dtype))
+                # reorder global DF to conform to modality order
+                idx = np.empty(mod_n_attr, dtype=mod_map.dtype)
+                idx[mod_map[mask] - 1] = np.arange(mod_n_attr)
+                df = df.iloc[idx].set_index(np.arange(mod_n_attr, dtype=mod_map.dtype))
 
-            if not only_drop:
                 # TODO: _prune_unused_categories
                 mod_df = getattr(mod, attr).set_index(np.arange(mod_n_attr))
                 mod_df = _update_and_concat(mod_df, df)
                 mod_df = mod_df.set_index(getattr(mod, f"{attr}_names"))
                 setattr(mod, attr, mod_df)
 
-        if drop:
+        if drop or only_drop:
             setattr(self, attr, getattr(self, attr).drop(columns=[col.name for col in cols]))
 
     def push_obs(

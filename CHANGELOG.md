@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning][].
 ### Changed
 
 - Subsetting a MuData object should be a bit faster.
+- Skip row alignment when pulling or pushing columns with `only_drop=True`.
 
 ### Fixed
 
