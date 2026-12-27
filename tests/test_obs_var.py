@@ -99,6 +99,22 @@ def test_set_var_names(mdata: md.MuData):  # https://github.com/scverse/mudata/i
         mdata.var = pd.DataFrame()
 
 
+@pytest.mark.parametrize("mdata", (0, 1), indirect=True)
+def test_only_drop_selected_columns(mdata: md.MuData):
+    mdata.var["keep"] = 1
+    mdata.var["mod1:score"] = 2
+    expected = mdata.var.copy()
+
+    mdata.pull_var(columns="feature_type", mods="mod1", only_drop=True)
+    assert "feature_type" not in mdata["mod1"].var
+    assert "feature_type" in mdata["mod2"].var
+    pd.testing.assert_frame_equal(mdata.var, expected)
+
+    mdata.push_var(columns="score", mods="mod1", only_drop=True)
+    assert "score" not in mdata["mod1"].var
+    pd.testing.assert_frame_equal(mdata.var, expected.drop(columns="mod1:score"))
+
+
 @pytest.mark.filterwarnings("ignore:.*var_vector.*deprecated:FutureWarning")
 def test_var_vector(rng: np.random.Generator, mdata: md.MuData):
     mdata.var["test"] = rng.uniform(size=mdata.n_vars)
