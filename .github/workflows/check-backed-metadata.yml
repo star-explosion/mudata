@@ -1,0 +1,215 @@
+name: Check backed metadata cleanup and ordinary transfers
+on:
+  push:
+    branches: ['verify/backed-drop-6992c9f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3','3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6992c9f5b1140d3536d33508b13871dc540050b6
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify revisions and install
+        run: |
+          test "$(git rev-parse HEAD)" = 6992c9f5b1140d3536d33508b13871dc540050b6
+          test "$(git rev-parse HEAD^)" = 02b660b0accde10e69b6d7d121ce01baf34651ac
+          git diff --stat HEAD^ HEAD
+          git fetch --no-tags origin 1b7cf46ef079d90a259567425b0c1ec7152d477e
+          git diff --exit-code FETCH_HEAD HEAD -- src CHANGELOG.md
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[io]' 'pandas==${{ matrix.pandas }}' fast-array-utils jsonschema referencing pytest ruff coverage awkward
+      - uses: actions/checkout@v4
+        with:
+          repository: scverse/scirpy
+          ref: c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          path: scirpy-data
+          sparse-checkout: src/scirpy/tests/data/wu2020_200.h5mu
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Compare seven-column transfers and deletion with disk-backed matrices
+        run: |
+          python -u - <<'PY'
+          import ast, platform, subprocess, statistics, tracemalloc, time, gc, warnings
+          from pathlib import Path
+          from importlib.metadata import version
+          import pandas as pd, numpy as np
+          from anndata import AnnData
+          from mudata import MuData
+          import mudata._core.mudata as core
+          p='src/mudata/_core/mudata.py'
+          assert Path(core.__file__).resolve()==Path(p).resolve()
+          if pd.__version__.startswith('2.'): pd.options.mode.copy_on_write=True
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,version('anndata'),version('mudata'))
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          tree=ast.parse(subprocess.check_output(['git','show','HEAD^:'+p]))
+          klass=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='MuData')
+          code=ast.Module(body=[x for x in klass.body if getattr(x,'name','') in ('_pull_attr','_push_attr')],type_ignores=[])
+          ns=vars(core).copy()
+          exec(compile(code,'parent.py','exec',flags=__import__('__future__').annotations.compiler_flag),ns)
+          methods=[ns,{k:getattr(MuData,k) for k in ('_pull_attr','_push_attr')}]
+          def select(i):
+              for name in ('_pull_attr','_push_attr'):
+                  setattr(MuData,name,methods[i][name])
+          import mudata as md
+          import anndata as ad
+          import scipy.sparse as sp
+          import sys
+          print('ENV',version('awkward'))
+          path=Path('scirpy-data/src/scirpy/tests/data/wu2020_200.h5mu')
+          assert path.stat().st_size==4337060
+          def load():
+              return md.read_h5mu(path)
+          def objs(d):
+              return [d,*d.mod.values()]
+          def shape(d):
+              return [(o.n_obs,o.n_vars,len(o.obs.columns),len(o.var.columns)) for o in objs(d)]
+          def check(a,b):
+              assert a.axis==b.axis and list(a.mod)==list(b.mod)
+              for u,v in zip(objs(a),objs(b)):
+                  for name in ('obs','var'):
+                      pd.testing.assert_frame_equal(getattr(u,name),getattr(v,name),check_exact=True)
+              for key in a.mod:
+                  for attr in ('obsmap','varmap'):
+                      np.testing.assert_array_equal(getattr(a,attr)[key],getattr(b,attr)[key],strict=True)
+                  x,y=a.mod[key].X,b.mod[key].X
+                  if sp.issparse(x):
+                      assert sp.issparse(y) and x.dtype==y.dtype and x.shape==y.shape and (x!=y).nnz==0
+                  elif x is None:
+                      assert y is None
+                  else:
+                      np.testing.assert_array_equal(x,y,strict=True)
+          import h5py
+          from unittest.mock import patch
+          def snapshot(d):
+              return {k:o.obs.copy(deep=True) for k,o in [(None,d),*d.mod.items()]}
+          def same(a,b):
+              assert list(a)==list(b)
+              for k in a:pd.testing.assert_frame_equal(a[k],b[k],check_exact=True)
+          def restore(d,frames):
+              for k,o in [(None,d),*d.mod.items()]:o.obs=frames[k].copy(deep=True)
+          def identical_values(left,right):
+              assert left.index.equals(right.index)
+              pd.testing.assert_series_equal(left,right,check_dtype=False,check_categorical=False,check_names=False,check_exact=True)
+          def verify_maps(d):
+              for name,obj in d.mod.items():
+                  for attr in ('obs','var'):
+                      ix=getattr(obj,attr).index.get_indexer(getattr(d,attr).index)+1
+                      np.testing.assert_array_equal(getattr(d,attr+'map')[name].ravel(),ix)
+          def check_values(d,reference):
+              for name,obj in reference.mod.items():
+                  if obj.X is None:continue
+                  x=d.mod[name].X[:]
+                  assert x.shape==obj.X.shape and x.dtype==obj.X.dtype
+                  if sp.issparse(x):assert (x!=obj.X).nnz==0
+                  else:np.testing.assert_array_equal(x,obj.X)
+          def exercise(source,tag):
+              ref=md.read_h5mu(source)
+              d=md.read_h5mu(source,backed='r')
+              assert d.isbacked and all(x.isbacked for x in d.mod.values())
+              assert d.n_obs==200 and all(x.n_obs==150 for x in d.mod.values())
+              assert len(set(d['gex'].obs_names)&set(d['airr'].obs_names))==100
+              same(snapshot(d),snapshot(ref))
+              verify_maps(d)
+              check_values(d,ref)
+              local=snapshot(ref)
+              local[None]=local[None].iloc[:,:0]
+              cols=[(m,c) for m in d.mod for c in local[m]]
+              assert len(cols)==7
+              print('INPUT',tag,len(cols),[(m,len(f)) for m,f in local.items()],[(k,int((np.diff(d.obsmap[k].ravel().astype(int)[d.obsmap[k].ravel()>0])<0).sum())) for k in d.mod])
+              ready=[]
+              for i in [0,1]:
+                  select(i)
+                  restore(d,local)
+                  d.pull_obs()
+                  ready.append(snapshot(d))
+              same(*ready)
+              full=ready[0]
+              for m,c in cols:
+                  identical_values(full[None][m+':'+c],local[m][c].reindex(d.obs_names))
+              reads=[]
+              realget=h5py.Dataset.__getitem__
+              def watch(ds,*a,**kw):
+                  if 'X' in ds.name.split('/'):reads.append(ds.name)
+                  return realget(ds,*a,**kw)
+              with patch.object(h5py.Dataset,'__getitem__',watch):
+                  check_values(d,ref)
+              assert reads
+              print('CONTROL matrix reads detected outside timing',len(reads))
+              reads.clear()
+              for op in ['pull_obs','push_obs']:
+                  pull=op=='pull_obs'
+                  for mode in ['only_drop','drop']:
+                      opts={mode:True}
+                      start=dict(full)
+                      expected=dict(full)
+                      changing=[*d.mod] if pull else [None]
+                      for k in changing:expected[k]=full[k].iloc[:,:0]
+                      if mode=='drop':
+                          for k in full:
+                              if k not in changing:start[k]=full[k].iloc[:,:0]
+                      snapshots=[]
+                      for i in [0,1]:
+                          select(i)
+                          restore(d,start)
+                          with patch.object(h5py.Dataset,'__getitem__',watch):
+                              getattr(d,op)(**opts)
+                          assert not reads,reads[:2]
+                          verify_maps(d)
+                          actual=snapshot(d)
+                          snapshots.append(actual)
+                          for k in full:
+                              if mode=='only_drop' or k in changing:
+                                  pd.testing.assert_frame_equal(actual[k],expected[k],check_exact=True)
+                              else:
+                                  assert sorted(actual[k].columns)==sorted(expected[k].columns)
+                                  for col in expected[k]:
+                                      identical_values(actual[k][col],expected[k][col])
+                      same(*snapshots)
+                      samples=[[],[]]
+                      for r in range(-2,12):
+                          for i in ([0,1] if r%2==0 else [1,0]):
+                              select(i)
+                              restore(d,start)
+                              fn=getattr(d,op)
+                              t=time.perf_counter_ns()
+                              fn(**opts)
+                              ms=(time.perf_counter_ns()-t)/1e6
+                              same(snapshot(d),snapshots[0])
+                              if r>=0:samples[i].append(ms)
+                      a,b=map(statistics.median,samples)
+                      print('RESULT',tag,op,mode,'ms',round(a,4),round(b,4),'ratio',round(a/b,3),'wins',sum(a>b for a,b in zip(*samples)))
+              verify_maps(d)
+              check_values(d,ref)
+              d.file.close()
+              reopened=md.read_h5mu(source)
+              check(reopened,ref)
+              print('CHECK',tag,'no matrix dataset indexing during audited operations, full data and original file unchanged on reopen')
+          exercise(path,'original')
+          ref=load()
+          rng=np.random.default_rng(280)
+          alt=MuData({name:o[rng.permutation(o.n_obs),:].copy() for name,o in ref.mod.items()})
+          assert all(not o.obs_names.equals(ref.mod[k].obs_names) for k,o in alt.mod.items())
+          out=Path('permuted.h5mu')
+          alt.write_h5mu(out)
+          exercise(out,'permuted')
+          PY
+          git diff --exit-code HEAD -- src tests CHANGELOG.md
