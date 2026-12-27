@@ -1,0 +1,175 @@
+name: Verify variable metadata in two PBMC modalities
+on:
+  push:
+    branches: ['verify/pbmc-variable-columns-6992c9f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3','3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6992c9f5b1140d3536d33508b13871dc540050b6
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify revisions and install
+        run: |
+          test "$(git rev-parse HEAD)" = 6992c9f5b1140d3536d33508b13871dc540050b6
+          test "$(git rev-parse HEAD^)" = 02b660b0accde10e69b6d7d121ce01baf34651ac
+          git diff --stat HEAD^ HEAD
+          git fetch --no-tags origin 1b7cf46ef079d90a259567425b0c1ec7152d477e
+          git diff --exit-code FETCH_HEAD HEAD -- src CHANGELOG.md
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[io]' 'pandas==${{ matrix.pandas }}' fast-array-utils jsonschema referencing pytest ruff coverage threadpoolctl
+      - uses: actions/checkout@v4
+        with:
+          repository: scverse/scvi-tools
+          ref: 360cf8032b0bb84ba9233d7b3f8ce26b3963915a
+          path: scvi-data
+          sparse-checkout: tests/test_data/10X/pbmc_10k_protein_v3/filtered_feature_bc_matrix.tar.gz
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify real metadata, row order and wall time on PBMC variable annotations
+        run: |
+          python -u - <<'PY'
+          import ast, platform, subprocess, statistics, tracemalloc, time, gc, warnings
+          from pathlib import Path
+          from importlib.metadata import version
+          import pandas as pd, numpy as np
+          from anndata import AnnData
+          from mudata import MuData
+          import mudata._core.mudata as core
+          p='src/mudata/_core/mudata.py'
+          assert Path(core.__file__).resolve()==Path(p).resolve()
+          if pd.__version__.startswith('2.'): pd.options.mode.copy_on_write=True
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,version('anndata'),version('mudata'))
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          tree=ast.parse(subprocess.check_output(['git','show','HEAD^:'+p]))
+          klass=next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=='MuData')
+          code=ast.Module(body=[x for x in klass.body if getattr(x,'name','') in ('_pull_attr','_push_attr')],type_ignores=[])
+          ns=vars(core).copy()
+          exec(compile(code,'parent.py','exec',flags=__import__('__future__').annotations.compiler_flag),ns)
+          methods=[ns,{k:getattr(MuData,k) for k in ('_pull_attr','_push_attr')}]
+          def select(i):
+              for name in ('_pull_attr','_push_attr'):
+                  setattr(MuData,name,methods[i][name])
+          import mudata as md
+          import anndata as ad
+          import scipy.sparse as sp
+          import sys
+          import tarfile, gzip, io
+          from scipy.io import mmread
+          from threadpoolctl import threadpool_limits
+          with tarfile.open('scvi-data/tests/test_data/10X/pbmc_10k_protein_v3/filtered_feature_bc_matrix.tar.gz') as tar:
+              def read(name):
+                  match=[entry for entry in tar.getmembers() if entry.isfile() and Path(entry.name).name==name+'.gz']
+                  assert len(match)==1 and match[0].size<2000000
+                  return io.BytesIO(gzip.decompress(tar.extractfile(match[0]).read()))
+              var=pd.read_csv(read('features.tsv'),sep='\t',names=['gene_ids','symbol','feature_types'],keep_default_na=False)
+              obs=pd.read_csv(read('barcodes.tsv'),sep='\t',header=None,keep_default_na=False)
+              with threadpool_limits(limits=1):
+                  counts=mmread(read('matrix.mtx')).T.tocsr()
+          print('INPUT',counts.shape,counts.nnz,var.feature_types.value_counts().to_dict())
+          assert counts.shape==(len(obs),len(var))
+          var.index=pd.Index(var.pop('symbol').astype(str),name=None)
+          var.index.name=None
+          mods={}
+          for modality,kind in [('rna','Gene Expression'),('adt','Antibody Capture')]:
+              mask=(var.feature_types==kind).to_numpy(dtype=bool)
+              if not mask.any(): continue
+              adata=AnnData(X=counts[:,mask].copy(),obs=pd.DataFrame(index=obs[0].tolist()),var=var.loc[mask].copy())
+              adata.var_names_make_unique()
+              mods[modality]=adata
+          assert len(mods)==2 and sum(v.n_vars for v in mods.values())==len(var)
+          def load():
+              return md.MuData({k:v.copy() for k,v in mods.items()})
+          def objs(d):
+              return [d,*d.mod.values()]
+          def shape(d):
+              return [(o.n_obs,o.n_vars,len(o.obs.columns),len(o.var.columns)) for o in objs(d)]
+          def check(a,b):
+              assert a.axis==b.axis and list(a.mod)==list(b.mod)
+              for u,v in zip(objs(a),objs(b)):
+                  for name in ('obs','var'):
+                      pd.testing.assert_frame_equal(getattr(u,name),getattr(v,name),check_exact=True)
+              for key in a.mod:
+                  for attr in ('obsmap','varmap'):
+                      np.testing.assert_array_equal(getattr(a,attr)[key],getattr(b,attr)[key],strict=True)
+                  x,y=a.mod[key].X,b.mod[key].X
+                  if sp.issparse(x):
+                      assert sp.issparse(y) and x.dtype==y.dtype and x.shape==y.shape and (x!=y).nnz==0
+                  elif x is None:
+                      assert y is None
+                  else:
+                      np.testing.assert_array_equal(x,y,strict=True)
+          print('CHECK objects',shape(load()))
+          total=0
+          for joined in [False,True]:
+              datasets=[]
+              for i in [0,1]:
+                  select(i)
+                  d=load()
+                  d.pull_var(join_common=joined)
+                  datasets.append(d)
+              check(*datasets)
+              base_data=datasets[0]
+              print('CHECK global columns',joined,list(base_data.var.columns))
+              for pull in [True,False]:
+                  label='pull_var' if pull else 'push_var'
+                  timing=[[],[]]
+                  for col in ['gene_ids','feature_types']:
+                      for mod in ['rna','adt'] if pull or not joined else [None]:
+                          ix=col if pull or joined else mod+':'+col
+                          expected=base_data.copy()
+                          obj=expected[mod] if pull else expected
+                          obj.var=obj.var.drop(columns=[ix])
+                          params=[dict(columns=col,mods=mod)] if mod else [dict(columns=col)]
+                          if mod:params.append(dict(columns=mod+':'+col))
+                          for args in params:
+                              reopened=[]
+                              for i in [0,1]:
+                                  select(i)
+                                  d=datasets[i].copy()
+                                  getattr(d,label)(**args,only_drop=True)
+                                  check(d,expected)
+                                  dest=Path('pbmc'+str(i)+'.h5mu')
+                                  d.write_h5mu(dest)
+                                  back=md.read_h5mu(dest)
+                                  assert [list(x.var.columns)for x in objs(back)]==[list(x.var.columns)for x in objs(expected)]
+                                  reopened.append(back)
+                              check(*reopened)
+                              total+=1
+                          d=base_data.copy()
+                          target=d[mod] if pull else d
+                          frame=target.var.copy()
+                          fn=getattr(d,label)
+                          for r,order in enumerate([(0,1),(1,0)]*7):
+                              for i in order:
+                                  select(i)
+                                  target.var=frame.copy()
+                                  start=time.perf_counter_ns()
+                                  fn(**params[0],only_drop=True)
+                                  elapsed=(time.perf_counter_ns()-start)/1e6
+                                  assert ix not in target.var
+                                  if r>=2:timing[i].append(elapsed)
+                  a,b=map(statistics.median,timing)
+                  print('RESULT',label,'joined',joined,len(timing[0]),'per version ms',a,b,'ratio',a/b,'wins',sum(x>y for x,y in zip(*timing)))
+          print('CONTROL',total,'matched explicit drop, retained fields, maps and X, and re-read metadata and matrices')
+          assert total==26
+          PY
