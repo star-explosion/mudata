@@ -1,0 +1,45 @@
+name: Check MuData stable Hatch environments and type annotations
+on:
+  push:
+    branches: ['verify/only-drop-hatch-1b7cf46']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ['3.12','3.14','types']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1b7cf46ef079d90a259567425b0c1ec7152d477e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.task == '3.12' && '3.12' || '3.14' }}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify checkout
+        run: |
+          test "$(git rev-parse HEAD)" = 1b7cf46ef079d90a259567425b0c1ec7152d477e
+          test "$(git rev-parse HEAD^)" = 02b660b0accde10e69b6d7d121ce01baf34651ac
+          git diff --check HEAD^ HEAD
+      - name: Run repository stable environment
+        if: matrix.task != 'types'
+        run: |
+          name=$(uvx hatch env show --json | jq -er 'to_entries | map(select((.key | startswith("hatch-test")) and (.key | contains("stable")) and (.value.python == "${{ matrix.task }}"))) | first.key')
+          echo "ENV $name"
+          uvx hatch run "$name":python -c "import sys, pandas, anndata, mudata; print('ENV',sys.version, pandas.__version__, anndata.__version__, mudata.__file__)"
+          uvx hatch run "$name":python -m pytest -q --tb=short
+      - name: Run repository type check
+        if: matrix.task == 'types'
+        run: uvx hatch run hatch-check-types:check
