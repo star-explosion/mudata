@@ -1,0 +1,87 @@
+name: Compare metadata-only drops and existing pandas test failures
+on:
+  push:
+    branches: ['verify/only-drop-pandas-modes-889206b']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3','3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 889206b629366bf47e0d99a107b49d7a4b51ac28
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Check source and install exact numerical and test dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = 889206b629366bf47e0d99a107b49d7a4b51ac28
+          test "$(git rev-parse HEAD^)" = 14900f5b9f1a22e6ea156009ce658c74dede8c53
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          uv pip install --system -e '.[io]' 'pandas==${{ matrix.pandas }}' anndata==0.14.0 numpy==2.5.5 scipy==1.18.1 zarr==3.5.0 h5py==3.16.0 fast-array-utils==1.7.0 pytest==9.2.0 jsonschema referencing coverage
+      - name: Compare both revisions without changing tests or expected failures
+        run: |
+          python -u - <<'PY'
+          import sys, subprocess as sp, itertools, xml.etree.ElementTree as ET
+          from importlib.metadata import version
+          script = """
+          import sys, subprocess, pathlib, pytest
+          import pandas as pd
+          ref, infer, cow, report = sys.argv[1:]
+          if infer != 'default':
+              pd.options.future.infer_string = bool(int(infer))
+              pd.options.mode.copy_on_write = bool(int(cow))
+          import mudata._core.mudata as m
+          path = pathlib.Path('src/mudata/_core/mudata.py')
+          assert pathlib.Path(m.__file__).resolve() == path.resolve()
+          assert path.read_bytes() == subprocess.check_output(['git','show',ref+':'+str(path)])
+          print('ENV',ref, pd.__version__,pd.options.future.infer_string, pd.options.mode.copy_on_write if pd.__version__.startswith('2.') else 'native', flush=True)
+          code = pytest.main(['-q','--tb=short','--disable-warnings','--junitxml',report,
+              'tests/test_view_copy.py::test_view_setattr','tests/test_io_backwards_compat.py::test_backwards_compat_files',
+              'tests/test_obs_var.py','tests/test_pull_push.py'])
+          if infer != 'default':
+              assert pd.options.future.infer_string == bool(int(infer)) and pd.options.mode.copy_on_write == bool(int(cow))
+          sys.exit(code)
+          """
+          modes=list(itertools.product(('0','1'),repeat=2)) if version('pandas')=='2.3.3' else [('default','default')]
+          summaries={}
+          for tag,ref in [('parent','HEAD^'),('candidate','HEAD')]:
+              sp.run(['git','restore','--source='+ref,'--','src/mudata/_core/mudata.py','tests/test_obs_var.py','CHANGELOG.md'],check=True)
+              sp.run(['git','diff','--exit-code',ref,'--','src/mudata/_core/mudata.py','tests/test_obs_var.py','CHANGELOG.md'],check=True)
+              for infer,cow in modes:
+                  report='../report-'+tag+infer+cow+'.xml'
+                  p=sp.run([sys.executable,'-u','-c',script,ref,infer,cow,report])
+                  assert p.returncode in (0,1)
+                  cases=list(ET.parse(report).iter('testcase'))
+                  assert not any(t.find('error') is not None for t in cases)
+                  failed=sorted((t.get('classname'),t.get('name'),t.find('failure').get('message')) for t in cases if t.find('failure') is not None)
+                  drops=[t for t in cases if 'test_obs_var' in t.get('classname') or 'test_pull_push' in t.get('classname')]
+                  passed=sum(t.find('failure') is None and t.find('skipped') is None for t in drops)
+                  print('MODE',tag,infer,cow,'metadata',passed,len(drops),'failure_entries',len(failed),[x[1]for x in failed],flush=True)
+                  assert bool(failed)==bool(p.returncode)
+                  summaries[tag,infer,cow]=(passed,len(drops),failed)
+          sp.run(['git','diff','--exit-code'],check=True)
+          for infer,cow in modes:
+              p,n,f=summaries['parent',infer,cow]
+              q,m,g=summaries['candidate',infer,cow]
+              assert p==n and q==m and p>=330 and q==p+2
+              assert f==g and all('test_backwards_compat_files' in x or 'test_view_setattr' in x for _,x,_ in f)
+              if infer=='default': assert not f
+              print('MATCH',infer,cow,'metadata',p,q,'identical failures',len(f),flush=True)
+          PY
